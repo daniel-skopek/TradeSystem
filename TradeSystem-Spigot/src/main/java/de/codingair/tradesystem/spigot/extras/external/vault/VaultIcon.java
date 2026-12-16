@@ -2,10 +2,7 @@ package de.codingair.tradesystem.spigot.extras.external.vault;
 
 import de.codingair.tradesystem.spigot.extras.external.EconomySupportType;
 import de.codingair.tradesystem.spigot.extras.external.TypeCap;
-import de.codingair.tradesystem.spigot.trade.Trade;
-import de.codingair.tradesystem.spigot.trade.gui.layout.types.feedback.FinishResult;
 import de.codingair.tradesystem.spigot.trade.gui.layout.types.impl.economy.EconomyIcon;
-import de.codingair.tradesystem.spigot.trade.gui.layout.utils.Perspective;
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
@@ -42,40 +39,15 @@ public class VaultIcon extends EconomyIcon<ShowVaultIcon> {
     }
 
     @Override
-    public @NotNull FinishResult tryFinish(@NotNull Trade trade, @NotNull Perspective perspective, @NotNull Player viewer, boolean initiationServer) {
-        FinishResult result = super.tryFinish(trade, perspective, viewer, initiationServer);
+    protected boolean tryWithdraw(@NotNull Player player, @NotNull BigDecimal value) {
+        EconomyResponse response = getEconomy().withdrawPlayer(player, value.doubleValue());
+        return response != null && response.transactionSuccess();
+    }
 
-        Player player = trade.getPlayer(perspective);
-        if (player == null) {
-            // might be a proxy trade
-            return result;
-        }
-
-        // fix exceeding balance limits by testing deposit first
-        double value = getOverallDifference(trade, perspective).doubleValue();
-        if (value < 0) {
-            // withdrawal -> check if possible
-            EconomyResponse response = getEconomy().withdrawPlayer(player, -value);
-            if (!response.transactionSuccess()) {
-                // got an error -> cancel trade finish
-                return FinishResult.ERROR_ECONOMY;
-            }
-
-            // deposit money again
-            getEconomy().depositPlayer(player, -value);
-        } else if (value > 0) {
-            // deposit -> check if possible
-            EconomyResponse response = getEconomy().depositPlayer(player, value);
-            if (!response.transactionSuccess()) {
-                // got an error -> cancel trade finish
-                return FinishResult.ERROR_ECONOMY;
-            }
-
-            // withdraw money again
-            getEconomy().withdrawPlayer(player, value);
-        }
-
-        return result;
+    @Override
+    protected boolean tryDeposit(@NotNull Player player, @NotNull BigDecimal value) {
+        EconomyResponse response = getEconomy().depositPlayer(player, value.doubleValue());
+        return response != null && response.transactionSuccess();
     }
 
     @Override

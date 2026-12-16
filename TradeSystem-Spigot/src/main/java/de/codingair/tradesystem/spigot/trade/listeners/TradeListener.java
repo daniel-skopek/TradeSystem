@@ -30,7 +30,8 @@ public class TradeListener implements Listener, ChatButtonListener {
     @Override
     public boolean onAsyncClick(Player player, UUID id, String type) {
         if (type != null && type.equals("TRADE_TOGGLE")) {
-            player.performCommand("trade toggle");
+            // called from the async chat thread: dispatch the command on the server thread
+            com.github.Anon8281.universalScheduler.UniversalScheduler.getScheduler(TradeSystem.getInstance()).runTask(player, () -> player.performCommand("trade toggle"));
             return true;
         }
 
@@ -40,6 +41,9 @@ public class TradeListener implements Listener, ChatButtonListener {
     @EventHandler
     public void onQuit(PlayerQuitEvent e) {
         TradeSystem.handler().quit(e.getPlayer());
+        // keep the long offline buffer only while it can still matter
+        long now = System.currentTimeMillis();
+        invitationBuffer.values().removeIf(time -> now - time > BUFFER_TIME_OFFLINE);
     }
 
     private boolean isBuffered(@NotNull Player player) {

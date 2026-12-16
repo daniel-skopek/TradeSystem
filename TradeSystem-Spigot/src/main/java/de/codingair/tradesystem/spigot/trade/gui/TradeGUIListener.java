@@ -58,8 +58,21 @@ public class TradeGUIListener implements Listener {
         if (trade != null && !TradeSystem.handler().isDropItems()) e.setCancelled(true);
     }
 
+    // Drag event that was already cancelled by another plugin (LOWEST/LOW) before CodingAPI's GUI listener (NORMAL)
+    // cancels every drag into the GUI. Such a cancel must be respected and not be reverted below.
+    private InventoryDragEvent cancelledByOtherPlugin;
+
+    @EventHandler(priority = EventPriority.LOW)
+    public void onEarlyDrag(InventoryDragEvent e) {
+        cancelledByOtherPlugin = e.isCancelled() ? e : null;
+    }
+
     @EventHandler(priority = EventPriority.HIGH)
     public void onDrag(InventoryDragEvent e) {
+        boolean cancelledByOther = cancelledByOtherPlugin == e;
+        cancelledByOtherPlugin = null;
+        if (cancelledByOther) return;
+
         if (e.getWhoClicked() instanceof Player) {
             Player player = (Player) e.getWhoClicked();
             Trade trade = TradeSystem.handler().getTrade(player);

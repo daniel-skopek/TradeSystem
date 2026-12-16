@@ -36,6 +36,7 @@ import de.codingair.tradesystem.spigot.trade.subscribe.PlayerSubscriber;
 import de.codingair.tradesystem.spigot.utils.CompatibilityUtilPlayer;
 import de.codingair.tradesystem.spigot.utils.FloodgateUtils;
 import de.codingair.tradesystem.spigot.utils.Lang;
+import de.codingair.tradesystem.spigot.trade.gui.layout.types.impl.economy.EconomyIcon;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -72,6 +73,11 @@ public abstract class Trade {
     protected UniversalRunnable countdown = null;
     protected int countdownTicks = 0;
     protected boolean cancelling = false;
+    /**
+     * Set once the finish check passed and items are being exchanged. While finishing, {@link #cancel()} is ignored so
+     * that a disconnect in this window cannot return items to their owner that are already handed to the partner.
+     */
+    protected boolean finishing = false;
 
     protected Trade(String player0, String player1, boolean initiationServer) {
         this.initiationServer = initiationServer;
@@ -419,6 +425,23 @@ public abstract class Trade {
         updateLater(0);
     }
 
+    private boolean collectEconomy() {
+        for (Perspective perspective : Perspective.main()) {
+            for (TradeIcon icon : layout[perspective.id()].getIcons()) {
+                if (icon instanceof EconomyIcon && !((EconomyIcon<?>) icon).collect(this, perspective)) return false;
+            }
+        }
+        return true;
+    }
+
+    private void refundEconomy() {
+        for (Perspective perspective : Perspective.main()) {
+            for (TradeIcon icon : layout[perspective.id()].getIcons()) {
+                if (icon instanceof EconomyIcon) ((EconomyIcon<?>) icon).refundCollected();
+            }
+        }
+    }
+
     /**
      * <b>Simulates</b> all trade icon exchanges.
      *
@@ -468,47 +491,83 @@ public abstract class Trade {
                 prepareFinish(perspective);
             }
 
+            // escrow: charge the paying side(s) now, so a failed withdrawal can never be paid out to the partner
+            if (!collectEconomy()) {
+                refundEconomy();
+                return false;
+            }
+
             return true;
         }).thenCompose(ready -> ready ? canFinish() : CompletableFuture.completedFuture(false)).thenApply(ready -> {
+            // The finish check may have taken a network round trip (proxy trades): re-check that the trade was not
+            // cancelled meanwhile (e.g. a player disconnected and got their items back) before exchanging anything.
+            synchronized (this) {
+                if (cancelling || !isActive()) {
+                    refundEconomy();
+                    return false;
+                }
+                if (ready) finishing = true;
+            }
+
             if (!ready) {
+                refundEconomy();
                 callEconomyError();
                 return false;
             }
 
-            boolean logFinish = false;
-            boolean[] droppedItems = new boolean[2];
-            TradeResult[] results = createResults();
+            boolean exchangeStarted = false;
+            try {
+                boolean logFinish = false;
+                boolean[] droppedItems = new boolean[2];
+                TradeResult[] results = createResults();
 
-            // exchange items
-            for (Perspective perspective : Perspective.main()) {
-                Player player = getPlayer(perspective);
-                if (player == null) continue;
+                // exchange items
+                exchangeStarted = true;
+                for (Perspective perspective : Perspective.main()) {
+                    Player player = getPlayer(perspective);
+                    if (player == null) continue;
 
-                boolean initiator = isInitiator(perspective);
-                droppedItems[perspective.id()] = exchangeItems(perspective, initiator);
+                    boolean initiator = isInitiator(perspective);
+                    droppedItems[perspective.id()] = exchangeItems(perspective, initiator);
 
-                if (initiator) logFinish = true;
+                    if (initiator) logFinish = true;
+                }
+
+                // prepare and send report
+                for (Perspective perspective : Perspective.main()) {
+                    sendReport(perspective, droppedItems[perspective.id()], results[perspective.id()]);
+                }
+
+                // exchange other goods AFTER sending the report for trade icon conformity
+                for (Perspective perspective : Perspective.main()) {
+                    exchangeOtherGoods(perspective);
+                }
+
+                // finish trade
+                for (Perspective perspective : Perspective.main()) {
+                    postFinish(perspective);
+                }
+
+                if (logFinish) TradeLogService.logLater(this.names[0], this.names[1], TradeLog.FINISHED.get(), 10);
+
+                closeTrade(results);
+                return true;
+            } catch (Throwable t) {
+                TradeSystem.getInstance().getLogger().log(java.util.logging.Level.SEVERE, "Trade between '" + getNames()[0] + "' and '" + getNames()[1]
+                        + "' failed while finishing" + (exchangeStarted ? " after the exchange started; escrowed money is NOT refunded, please check manually." : "; refunding."), t);
+                synchronized (this) {
+                    finishing = false;
+                }
+                // Before the exchange nothing was handed over yet: give money and items back. After it started, only
+                // return what is still in the GUI (cancel) to avoid paying anything out twice.
+                if (!exchangeStarted) refundEconomy();
+                try {
+                    cancel();
+                } catch (Throwable t2) {
+                    TradeSystem.getInstance().getLogger().log(java.util.logging.Level.SEVERE, "Could not cancel the failed trade", t2);
+                }
+                return false;
             }
-
-            // prepare and send report
-            for (Perspective perspective : Perspective.main()) {
-                sendReport(perspective, droppedItems[perspective.id()], results[perspective.id()]);
-            }
-
-            // exchange other goods AFTER sending the report for trade icon conformity
-            for (Perspective perspective : Perspective.main()) {
-                exchangeOtherGoods(perspective);
-            }
-
-            // finish trade
-            for (Perspective perspective : Perspective.main()) {
-                postFinish(perspective);
-            }
-
-            if (logFinish) TradeLogService.logLater(this.names[0], this.names[1], TradeLog.FINISHED.get(), 10);
-
-            closeTrade(results);
-            return true;
         });
     }
 
@@ -638,13 +697,21 @@ public abstract class Trade {
             if (item != null && item.getType() != Material.AIR) {
                 int rest = checkItemFit(player, item);
 
-                if (rest <= 0) player.getInventory().addItem(item);
-                else {
+                if (rest <= 0) {
+                    // addItem may still return leftovers (e.g. oversized stacks): drop them instead of losing them
+                    for (ItemStack leftover : player.getInventory().addItem(item).values()) {
+                        droppedItems |= dropItem(player, leftover);
+                    }
+                } else {
                     ItemStack toDrop = item.clone();
                     toDrop.setAmount(rest);
 
                     item.setAmount(item.getAmount() - rest);
-                    if (item.getAmount() > 0) player.getInventory().addItem(item);
+                    if (item.getAmount() > 0) {
+                        for (ItemStack leftover : player.getInventory().addItem(item).values()) {
+                            droppedItems |= dropItem(player, leftover);
+                        }
+                    }
 
                     droppedItems |= dropItem(player, toDrop);
                 }
@@ -681,6 +748,8 @@ public abstract class Trade {
 
     public synchronized void cancel(@Nullable String message, boolean alreadyCalled) {
         if (cancelling) return;  // already cancelling
+        if (finishing) return;  // items are being exchanged, a cancel now would duplicate them
+        refundEconomy();
 
         TradeResult[] results = createResults();
 

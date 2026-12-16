@@ -179,7 +179,10 @@ public abstract class EconomyIcon<T extends Transition.Consumer<BigDecimal> & Tr
 
     @Override
     public @NotNull FinishResult tryFinish(@NotNull Trade trade, @NotNull Perspective perspective, @NotNull Player viewer, boolean initiationServer) {
-        if (value.signum() > 0 && getBalance(trade, perspective).compareTo(value) < 0) {
+        // The net payment may already be held in escrow (see collect), so count it as available.
+        BigDecimal available = getBalance(trade, perspective);
+        if (collected != null) available = available.add(collected);
+        if (value.signum() > 0 && available.compareTo(value) < 0) {
             return FinishResult.ERROR_ECONOMY;
         }
 
@@ -195,11 +198,28 @@ public abstract class EconomyIcon<T extends Transition.Consumer<BigDecimal> & Tr
         int sign = diff.signum();
 
         if (sign < 0) {
-            withdraw(player, diff.negate());
+            if (collected != null) {
+                // already withdrawn in escrow before the exchange
+                collected = null;
+                collectedFrom = null;
+            } else {
+                withdraw(player, diff.negate());
+            }
         } else if (sign > 0) {
-            deposit(player, diff);
-
             Player other = trade.getPlayer(perspective.flip());
+
+            if (!tryDeposit(player, diff)) {
+                // The payer's money is already withdrawn: give it back instead of letting it vanish.
+                if (other != null) {
+                    deposit(other, diff);
+                    Bukkit.getLogger().warning("[TradeSystem] Could not deposit " + diff + " " + namePlural + " to " + player.getName()
+                            + "; refunded the amount to " + other.getName() + ".");
+                } else {
+                    Bukkit.getLogger().severe("[TradeSystem] Could not deposit " + diff + " " + namePlural + " to " + player.getName()
+                            + " and the paying player is on another server; manual refund to " + trade.getNames()[perspective.flip().id()] + " required.");
+                }
+                return;
+            }
 
             // call economy receive event for external logging purposes
             TradeReceiveEconomyEvent e = other != null ?
@@ -262,7 +282,60 @@ public abstract class EconomyIcon<T extends Transition.Consumer<BigDecimal> & Tr
 
     protected abstract void withdraw(Player player, @NotNull BigDecimal value);
 
+    /**
+     * Withdraws the given value and reports whether it succeeded. The default implementation checks the balance first;
+     * implementations with a transaction result (e.g. Vault) should override this.
+     */
+    protected boolean tryWithdraw(@NotNull Player player, @NotNull BigDecimal value) {
+        if (getBalance(player).compareTo(value) < 0) return false;
+        withdraw(player, value);
+        return true;
+    }
+
+    // --- Escrow: the paying side is charged before the items are exchanged ---------------------------------------
+    private Player collectedFrom;
+    private BigDecimal collected;
+
+    /**
+     * Withdraws this player's net payment before the trade is finished (escrow).
+     *
+     * @return false if the withdrawal failed; the trade must not be finished then.
+     */
+    public boolean collect(@NotNull Trade trade, @NotNull Perspective perspective) {
+        if (collected != null) return true;
+        Player player = trade.getPlayer(perspective);
+        if (player == null) return true;  // remote player of a proxy trade: handled by the other server
+
+        BigDecimal diff = getOverallDifference(trade, perspective);
+        if (diff.signum() >= 0) return true;
+
+        BigDecimal amount = diff.negate();
+        if (!tryWithdraw(player, amount)) return false;
+        this.collectedFrom = player;
+        this.collected = amount;
+        return true;
+    }
+
+    /**
+     * Gives back money taken by {@link #collect(Trade, Perspective)} if the trade did not finish.
+     */
+    public void refundCollected() {
+        if (collected == null || collectedFrom == null) return;
+        deposit(collectedFrom, collected);
+        collected = null;
+        collectedFrom = null;
+    }
+
     protected abstract void deposit(Player player, @NotNull BigDecimal value);
+
+    /**
+     * Deposits the given value and reports whether it succeeded. Implementations with a transaction result
+     * (e.g. Vault) should override this.
+     */
+    protected boolean tryDeposit(@NotNull Player player, @NotNull BigDecimal value) {
+        deposit(player, value);
+        return true;
+    }
 
     protected abstract @NotNull TypeCap getMaxSupportedValue();
 

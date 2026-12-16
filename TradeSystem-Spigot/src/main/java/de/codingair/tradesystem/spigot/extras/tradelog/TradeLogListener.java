@@ -12,8 +12,7 @@ public class TradeLogListener implements Listener {
 
     @EventHandler
     public void onTradeFinish(AsyncPlayerPreLoginEvent e) {
-        UniversalScheduler.getScheduler(TradeSystem.getInstance()).runTaskAsynchronously(() ->{
-            TradeLogService.registerOrUpdatePlayer(e.getUniqueId(), e.getName());
-        });
+        // AsyncPlayerPreLoginEvent already runs off the main thread
+        TradeLogService.registerOrUpdatePlayer(e.getUniqueId(), e.getName());
     }
 }
