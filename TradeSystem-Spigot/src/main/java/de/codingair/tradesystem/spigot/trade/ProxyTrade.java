@@ -28,9 +28,16 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.logging.Level;
 import java.util.stream.Stream;
 
 public class ProxyTrade extends Trade {
+    /**
+     * How long to wait for the other server to confirm the trade. Must be long enough for a lag spike: the other server
+     * may have finished the trade although its answer has not arrived yet.
+     */
+    private static final long FINISH_TIMEOUT_SECONDS = 5;
+
     private final Player player;
     private final String other;
     private final CompletableFuture<Void> packetInitialization = new CompletableFuture<>();
@@ -79,7 +86,11 @@ public class ProxyTrade extends Trade {
     }
 
     public boolean receiveFinishCheck() {
-        boolean success = tryFinish(Perspective.PRIMARY);
+        boolean success;
+        synchronized (this) {
+            // the player may have revoked the ready state while the other server was already finishing
+            success = !cancelling && isActive() && ready[0] && ready[1] && tryFinish(Perspective.PRIMARY);
+        }
         finishCheck.complete(success);
         return success;
     }
@@ -300,10 +311,32 @@ public class ProxyTrade extends Trade {
 
     @Override
     protected @NotNull CompletableFuture<Boolean> canFinish() {
-        return TradeSystem.proxyHandler()
-                .send(new TradeCheckFinishPacket(this.player.getName(), this.other), this.player)  // test if other player can finish
-                .thenApply(BooleanPacket::getBoolean)
-                .thenCompose(ready -> ready ? finishCheck : CompletableFuture.completedFuture(false));  // test this player once the other server checks in
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        synchronized (this) {
+            if (cancelling || !isActive()) return CompletableFuture.completedFuture(false);
+            // from now on, the other server may finish the trade
+            awaitingPartner = true;
+        }
+
+        // no answer: complete with false to cancel the trade instead of leaving it open
+        UniversalScheduler.getScheduler(TradeSystem.getInstance()).runTaskLater(() -> result.complete(false), FINISH_TIMEOUT_SECONDS * 20L);
+
+        try {
+            TradeSystem.proxyHandler()
+                    .send(new TradeCheckFinishPacket(this.player.getName(), this.other), this.player, FINISH_TIMEOUT_SECONDS * 1000L)  // test if other player can finish
+                    .thenApply(BooleanPacket::getBoolean)
+                    .thenCompose(ready -> ready ? finishCheck : CompletableFuture.completedFuture(false))  // test this player once the other server checks in
+                    .whenComplete((ready, t) -> {
+                        if (t != null) TradeSystem.getInstance().getLogger().log(Level.WARNING, "Could not check whether the trade between '" + player.getName() + "' and '" + other + "' can finish", t);
+                        // the answer or timeout may arrive on another thread
+                        UniversalScheduler.getScheduler(TradeSystem.getInstance()).runTask(() -> result.complete(t == null && ready));
+                    });
+        } catch (RuntimeException e) {
+            TradeSystem.getInstance().getLogger().log(Level.WARNING, "Could not send the finish check of the trade between '" + player.getName() + "' and '" + other + "'", e);
+            result.complete(false);
+        }
+
+        return result;
     }
 
     @Override

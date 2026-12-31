@@ -78,6 +78,13 @@ public abstract class Trade {
      * that a disconnect in this window cannot return items to their owner that are already handed to the partner.
      */
     protected boolean finishing = false;
+    /**
+     * Set while the other server decides whether the trade finishes. It may already be handing over our items, so
+     * {@link #cancel()} is postponed until its answer arrives; returning the items now would duplicate them.
+     */
+    protected boolean awaitingPartner = false;
+    private boolean postponedCancel = false;
+    private String postponedCancelMessage;
 
     protected Trade(String player0, String player1, boolean initiationServer) {
         this.initiationServer = initiationServer;
@@ -502,6 +509,7 @@ public abstract class Trade {
             // The finish check may have taken a network round trip (proxy trades): re-check that the trade was not
             // cancelled meanwhile (e.g. a player disconnected and got their items back) before exchanging anything.
             synchronized (this) {
+                awaitingPartner = false;
                 if (cancelling || !isActive()) {
                     refundEconomy();
                     return false;
@@ -511,7 +519,8 @@ public abstract class Trade {
 
             if (!ready) {
                 refundEconomy();
-                callEconomyError();
+                if (postponedCancel) cancel(postponedCancelMessage);
+                else callEconomyError();
                 return false;
             }
 
@@ -520,6 +529,7 @@ public abstract class Trade {
                 boolean logFinish = false;
                 boolean[] droppedItems = new boolean[2];
                 TradeResult[] results = createResults();
+                logItemsOfOfflinePlayers(true);
 
                 // exchange items
                 exchangeStarted = true;
@@ -749,6 +759,13 @@ public abstract class Trade {
     public synchronized void cancel(@Nullable String message, boolean alreadyCalled) {
         if (cancelling) return;  // already cancelling
         if (finishing) return;  // items are being exchanged, a cancel now would duplicate them
+        if (awaitingPartner && !alreadyCalled && TradeSystem.getInstance().isEnabled()) {
+            // alreadyCalled: the other server cancelled the trade, so it did not and will not finish it
+            if (!postponedCancel) postponedCancelMessage = message;
+            postponedCancel = true;
+            return;
+        }
+        if (postponedCancel) logItemsOfOfflinePlayers(false);
         refundEconomy();
 
         TradeResult[] results = createResults();
@@ -802,6 +819,27 @@ public abstract class Trade {
         }
 
         closeTrade(results);
+    }
+
+    /**
+     * A player who left while the other server was deciding cannot get items anymore. Log them, so they can be given
+     * back manually.
+     */
+    private void logItemsOfOfflinePlayers(boolean received) {
+        for (Perspective perspective : Perspective.main()) {
+            Player player = getPlayer(perspective);
+            if (player == null || player.isOnline()) continue;
+
+            List<ItemStack> items = new ArrayList<>();
+            for (int i = 0; i < slots.size(); i++) {
+                ItemStack item = received ? getCurrentDisplayedItem(perspective, i) : getCurrentOfferedItem(perspective, i);
+                if (item != null && item.getType() != Material.AIR) items.add(item);
+            }
+            if (items.isEmpty()) continue;
+
+            TradeSystem.getInstance().getLogger().severe("Player '" + player.getName() + "' left while a proxy trade between '" + names[0] + "' and '" + names[1]
+                    + "' was being " + (received ? "finished. Undelivered received items: " : "cancelled. Unreturned own items: ") + items);
+        }
     }
 
     private void sendReport(@NotNull Perspective perspective, boolean droppedItems, @NotNull TradeResult result) {
